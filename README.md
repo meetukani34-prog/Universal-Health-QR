@@ -11,7 +11,7 @@
 
 ### 🏥 For Patients
 - **Universal Health QR**: A unique digital identity containing critical health data (vitals, blood group, allergies) accessible instantly by paramedics in emergencies.
-- **Secure Medical Vault**: HIPAA-compliant storage of clinical records, prescriptions, and reports, protected by OTP verification.
+- **Secure Medical Vault**: Secure storage of clinical records, prescriptions, and reports with privacy-first design, protected by OTP verification.
 - **AI Health & Wellness Assistant**: A smart assistant capable of explaining medical terms, analyzing symptoms, and calculating BMI.
 - **Anonymous Mental Health Support**: A private space for mental health tracking, assessment, and AI-driven empathetic support.
 - **Appointment Tracking**: Real-time monitoring of doctor visits and upcoming appointments.
