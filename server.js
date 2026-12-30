@@ -2,8 +2,8 @@
 try { require('dotenv').config(); } catch (e) { }
 
 const express = require('express');
-const admin = require('firebase-admin');
-const { onRequest } = require('firebase-functions/v2/https');
+const Database = require('better-sqlite3');
+const rateLimit = require('express-rate-limit');
 const QRCode = require('qrcode');
 const { v4: uuidv4 } = require('uuid');
 const bcrypt = require('bcryptjs');
@@ -18,6 +18,7 @@ const { Resend } = require('resend');
 // Initialize Resend if key exists
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 const app = express();
+app.set('trust proxy', 1);
 
 // -- Universal CORS Middleware (Apply before everything) --
 app.use(cors());
@@ -47,18 +48,20 @@ const mailerConfig = {
 };
 const mailerTransport = nodemailer.createTransport(mailerConfig);
 
-// Startup SMTP Verification
-mailerTransport.verify((error, success) => {
-  if (error) {
-    console.error('- SMTP Connection Error:', error.message);
-    console.warn('--  System will fallback to Dev Mode for Forgot Password.');
-  } else {
-    console.log('- SMTP Mailer Ready (connected to ' + mailerConfig.host + ')');
-  }
-});
+// Startup SMTP Verification (local server only — avoid cold-start sockets in serverless)
+if (require.main === module) {
+  mailerTransport.verify((error, success) => {
+    if (error) {
+      console.error('- SMTP Connection Error:', error.message);
+      console.warn('--  System will fallback to Dev Mode for Forgot Password.');
+    } else {
+      console.log('- SMTP Mailer Ready (connected to ' + mailerConfig.host + ')');
+    }
+  });
+}
 
 // -- In-Memory OTP Store (bulletproof fallback for Railway) --
-let serviceAccount = null;
+
 const memoryOtpStore = new Map();
 function setMemoryOtp(email, otp, purpose) {
   const key = `${email}::${purpose}`;
@@ -308,37 +311,7 @@ function buildContactEmailHtml(data) {
 // (Environment variables now loaded at the top)
 
 
-// Initialize Firebase
-let firebaseInitialized = false;
-if (admin.apps.length === 0) {
-  const saKey = process.env.SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT;
-  if (saKey) {
-    try {
-      serviceAccount = JSON.parse(saKey);
-      admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount)
-      });
-      console.log('- Firebase Initialized via Service Account (Railway mode)');
-      firebaseInitialized = true;
-    } catch (e) {
-      console.error('CRITICAL: Firebase Service Account Parse Error:', e.message);
-      console.error('Key length:', saKey ? saKey.length : 0);
-      console.error('First 10 chars:', saKey ? saKey.substring(0, 10) : 'none');
-    }
-  } else {
-    console.warn('WARNING: No SERVICE_ACCOUNT_KEY found. Firestore operations will fail.');
-    if (process.env.GOOGLE_CLOUD_PROJECT) {
-      try {
-        admin.initializeApp();
-        firebaseInitialized = true;
-      } catch (e) { console.error('GCP Auto-init failed:', e.message); }
-    }
-  }
-} else {
-  firebaseInitialized = true;
-}
 
-const firestore = firebaseInitialized ? admin.firestore() : null;
 
 const OpenAI = require('openai');
 
@@ -357,6 +330,9 @@ const PORT = parseInt(process.env.PORT || 3000);
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+// -- Serve Static Files --
+app.use(express.static(path.join(__dirname, 'public')));
 
 app.post('/api/contact', async (req, res) => {
   console.log('--- Incoming Contact Request ---');
@@ -416,24 +392,9 @@ app.use(express.json());
 // Railway Health Check
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
-app.get('/api/health-db', (req, res) => {
-  res.json({
-    firebase_initialized: admin.apps.length > 0,
-    firestore_active: !!firestore,
-    project_id: admin.apps.length > 0 ? admin.app().options.projectId : 'unknown',
-    apps_count: admin.apps.length,
-    has_sa_key: !!(process.env.FIREBASE_SERVICE_ACCOUNT || process.env.SERVICE_ACCOUNT_KEY)
-  });
-});
 
-app.get('/api/debug/patients', async (req, res) => {
-  try {
-    if (!firestore) return res.status(500).json({ error: 'DB not init' });
-    const snap = await firestore.collection('patients').get();
-    const emails = snap.docs.map(doc => doc.data().email);
-    res.json({ count: emails.length, emails });
-  } catch (err) { res.status(500).json({ error: err.message }); }
-});
+
+
 
 const serverLogs = [];
 const originalLog = console.log;
@@ -450,177 +411,57 @@ console.error = (...args) => {
 };
 
 app.get('/api/debug/logs', (req, res) => res.json({ logs: serverLogs }));
-app.get('/api/debug/project-id', (req, res) => {
-  res.json({
-    project_id: admin.apps.length > 0 ? (admin.app().options.projectId || 'N/A') : 'unknown',
-    apps: admin.apps.length,
-    sa_project_id: (typeof serviceAccount !== 'undefined' && serviceAccount) ? serviceAccount.project_id : 'none'
-  });
-});
+
 
 const storage = multer.memoryStorage();
 const upload = multer({ storage, limits: { fileSize: 10 * 1024 * 1024 } });
 
 let db;
-const DB_PATH = path.join(__dirname, 'healthqr.db');
+const BUNDLED_DB_PATH = path.join(__dirname, 'healthqr.db');
+const DB_PATH = (process.env.VERCEL && !fs.existsSync(BUNDLED_DB_PATH))
+  ? path.join('/tmp', 'healthqr.db')
+  : BUNDLED_DB_PATH;
 
-// --- Firestore Compatibility Layer ---
-// These functions mock SQL behavior but talk to Firestore
+// --- SQLite Data Layer ---
+async function ensureDB() {
+  if (!db) {
+    await initDB();
+  }
+  return db;
+}
+
 async function run(sql, params = []) {
-  if (!firestore) return console.warn('Skipping Firestore RUN - DB not initialized');
   try {
-    const tableMatch = sql.match(/(?:INSERT INTO|UPDATE|DELETE FROM) (\w+)/i);
-    const table = tableMatch ? tableMatch[1] : null;
-    if (!table) return;
-
-    console.log(`- DB RUN: ${table} | SQL: ${sql.substring(0, 50)}...`);
-
-    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore Timeout')), 15000));
-
-    if (sql.toUpperCase().startsWith('INSERT INTO')) {
-      const colMatch = sql.match(/\((.*?)\)/);
-      if (!colMatch) return;
-      const cols = colMatch[1].split(',').map(c => c.trim());
-      const data = {};
-      cols.forEach((c, i) => data[c] = params[i]);
-      data.updated_at = new Date().toISOString();
-
-      if (data.id) {
-        await Promise.race([firestore.collection(table).doc(String(data.id)).set(data, { merge: true }), timeout]);
-      } else {
-        await Promise.race([firestore.collection(table).add(data), timeout]);
-      }
-    } else if (sql.toUpperCase().startsWith('UPDATE')) {
-      const whereMatch = sql.match(/WHERE (.*?)(?:$|ORDER BY|LIMIT)/i);
-      if (!whereMatch) return;
-      const whereClause = whereMatch[1];
-      const [whereCol] = whereClause.split('=').map(s => s.trim().replace(/\?/, ''));
-      const qValue = params[params.length - 1];
-
-      const snap = await Promise.race([firestore.collection(table).where(whereCol, '==', qValue).get(), timeout]);
-
-      const updateData = {};
-      const setPart = sql.match(/SET (.*?) WHERE/i)[1];
-      const setCols = setPart.split(',').map(s => s.split('=')[0].trim());
-      setCols.forEach((c, i) => updateData[c] = params[i]);
-      updateData.updated_at = new Date().toISOString();
-
-      const batch = firestore.batch();
-      snap.forEach(doc => batch.update(doc.ref, updateData));
-      await Promise.race([batch.commit(), timeout]);
-    }
+    const conn = await ensureDB();
+    if (!conn) throw new Error('Database not initialized');
+    const stmt = conn.prepare(sql);
+    return stmt.run(...params);
   } catch (err) {
-    console.error('Firestore RUN error:', err.message, sql);
-    throw err; // Throw to allow caller to handle failure
+    console.error('SQLite RUN error:', err.message, sql);
+    throw err;
   }
 }
 
 async function get(sql, params = []) {
-  if (!firestore) return null;
   try {
-    const tableMatch = sql.match(/FROM (\w+)/i);
-    const table = tableMatch ? tableMatch[1] : null;
-    if (!table) return null;
-
-    console.log(`- DB GET: ${table} | Params:`, params);
-
-    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore Timeout')), 15000));
-
-    const whereMatch = sql.match(/WHERE (.*?)(?:$|ORDER BY|LIMIT)/i);
-    if (!whereMatch) {
-      const snap = await Promise.race([firestore.collection(table).limit(1).get(), timeout]);
-      return snap.empty ? null : { id: snap.docs[0].id, ...snap.docs[0].data() };
-    }
-
-    let query = firestore.collection(table);
-    if (whereMatch) {
-      const conditions = whereMatch[1].split(/\s+AND\s+/i);
-      let paramIdx = 0;
-      conditions.forEach((cond) => {
-        const parts = cond.split(/(=|>=|<=|>|<)/);
-        if (parts.length >= 3) {
-          const col = parts[0].trim();
-          const op = parts[1] === '=' ? '==' : parts[1];
-          let valStr = parts[2].trim();
-          let val;
-          if (valStr === '?') {
-            val = params[paramIdx++];
-          } else {
-            // Extract literal value (remove quotes if any)
-            val = valStr.replace(/^['"](.*)['"]$/, '$1');
-            if (val === '0') val = 0;
-            if (val === '1') val = 1;
-            if (val.includes("datetime('now')")) val = new Date().toISOString();
-          }
-          query = query.where(col, op, val);
-        }
-      });
-    }
-
-    if (sql.includes('ORDER BY')) {
-      const orderCol = sql.match(/ORDER BY (\w+)/i)[1];
-      const direction = sql.includes('DESC') ? 'desc' : 'asc';
-      query = query.orderBy(orderCol, direction);
-    }
-
-    const snap = await Promise.race([query.limit(1).get(), timeout]);
-    return snap.empty ? null : { id: snap.docs[0].id, ...snap.docs[0].data() };
+    const conn = await ensureDB();
+    if (!conn) return null;
+    const stmt = conn.prepare(sql);
+    return stmt.get(...params);
   } catch (err) {
-    console.error(`Firestore GET error: ${err.message} | Code: ${err.code} | SQL: ${sql}`);
+    console.error('SQLite GET error:', err.message, sql);
     return null;
   }
 }
 
 async function all(sql, params = []) {
-  if (!firestore) return [];
   try {
-    const tableMatch = sql.match(/FROM (\w+)/i);
-    const table = tableMatch ? tableMatch[1] : null;
-    if (!table) return [];
-
-    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore Timeout')), 15000));
-
-    let query = firestore.collection(table);
-    const whereMatch = sql.match(/WHERE (.*?)(?:$|ORDER BY|LIMIT)/i);
-
-    if (whereMatch) {
-      const conditions = whereMatch[1].split(/\s+AND\s+/i);
-      let paramIdx = 0;
-      conditions.forEach((cond) => {
-        const parts = cond.split(/(=|>=|<=|>|<)/);
-        if (parts.length >= 3) {
-          const col = parts[0].trim();
-          const op = parts[1] === '=' ? '==' : parts[1];
-          let valStr = parts[2].trim();
-          let val;
-          if (valStr === '?') {
-            val = params[paramIdx++];
-          } else {
-            val = valStr.replace(/^['"](.*)['"]$/, '$1');
-            if (val === '0') val = 0;
-            if (val === '1') val = 1;
-            if (val.includes("datetime('now')")) val = new Date().toISOString();
-          }
-          query = query.where(col, op, val);
-        }
-      });
-    }
-
-    if (sql.includes('ORDER BY')) {
-      const orderCol = sql.match(/ORDER BY (\w+)/i)[1];
-      const direction = sql.includes('DESC') ? 'desc' : 'asc';
-      query = query.orderBy(orderCol, direction);
-    }
-
-    if (sql.includes('LIMIT')) {
-      const limit = parseInt(sql.match(/LIMIT (\d+)/i)[1]);
-      query = query.limit(limit);
-    }
-
-    const snap = await Promise.race([query.get(), timeout]);
-    return snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const conn = await ensureDB();
+    if (!conn) return [];
+    const stmt = conn.prepare(sql);
+    return stmt.all(...params);
   } catch (err) {
-    console.error('Firestore ALL error:', err.message, sql);
+    console.error('SQLite ALL error:', err.message, sql);
     return [];
   }
 }
@@ -702,24 +543,14 @@ function formatPatientFromDB(p) {
 }
 
 async function initDB() {
-  console.log('- Initializing Firestore Database Connection...');
-
-  // Seed default Super Admin if none exists
+  if (db) return;
+  console.log('- Initializing SQLite Database...');
   try {
-    const saSnap = await firestore.collection('super_admins').limit(1).get();
-    if (saSnap.empty) {
-      const id = uuidv4();
-      await firestore.collection('super_admins').doc(id).set({
-        id,
-        name: 'Super Admin',
-        email: 'admin@uhqr.com',
-        password_hash: bcrypt.hashSync('Admin@123', 10),
-        created_at: new Date().toISOString()
-      });
-      console.log('  - Seeded default Super Admin');
-    }
+    db = new Database(DB_PATH, process.env.VERCEL && DB_PATH === BUNDLED_DB_PATH ? { readonly: true } : {});
+    console.log('  - SQLite Connection Established:', DB_PATH);
   } catch (err) {
-    console.error('Error seeding Firestore:', err);
+    console.error('  - SQLite Connection Failed:', err.message);
+    db = null;
   }
 }
 
@@ -744,11 +575,11 @@ app.post('/api/patients/register', upload.single('photo'), async (req, res) => {
 
     const patientId = generatePatientId(name, phone);
     let photo = req.file ? `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}` : null;
-    
+
     // Firestore limit is 1MB. If photo is large, omit it to save the record.
     if (photo && photo.length > 800000) {
-      console.warn(`- Photo for ${emailLower} is too large (${Math.round(photo.length/1024)}KB), omitting from DB`);
-      photo = null; 
+      console.warn(`- Photo for ${emailLower} is too large (${Math.round(photo.length / 1024)}KB), omitting from DB`);
+      photo = null;
     }
     const qrUrl = `${req.protocol}://${req.get('host')}/#/patient/${patientId}`;
     const qrCodeDataUrl = await QRCode.toDataURL(qrUrl, { width: 400, margin: 2, color: { dark: '#005d90', light: '#ffffff' } });
@@ -2686,8 +2517,6 @@ app.post('/api/mental-health/chat', async (req, res) => {
   }
 });
 
-app.get('*', async (req, res) => { res.sendFile(path.join(__dirname, 'public', 'index.html')); });
-
 // ============================================================
 // IDENTITY RESTORATION - Password Reset (Production)
 // ============================================================
@@ -2854,9 +2683,19 @@ app.post('/api/auth/password-reset/update', async (req, res) => {
   }
 });
 
+// Avoid 500/HTML fallback for browser favicon requests
+app.get('/favicon.ico', (req, res) => {
+  res.status(204).end();
+});
+
 // Handle 404 for API
 app.use('/api/*', (req, res) => {
   res.status(404).json({ error: 'Endpoint not found' });
+});
+
+// Fallback for SPA: Serve index.html for all non-API routes
+app.get('*', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
 // Final error handler
@@ -2870,25 +2709,20 @@ function gracefulShutdown() {
   console.log('\n- Shutting down gracefully...');
   process.exit(0);
 }
-process.on('SIGINT', gracefulShutdown);
-process.on('SIGTERM', gracefulShutdown);
 
-// Start logic
+// Start logic (local standalone server)
 if (require.main === module) {
+  process.on('SIGINT', gracefulShutdown);
+  process.on('SIGTERM', gracefulShutdown);
   initDB().then(() => {
     app.listen(PORT, () => {
       console.log(`\n🚀 Sarvam Health Core running on http://localhost:${PORT}`);
     });
   });
-} else {
-  // Export for Firebase Functions
-  initDB(); // Warm up firestore
-  exports.api = onRequest({
-    memory: "512MiB",
-    timeoutSeconds: 60,
-    region: "us-central1"
-  }, app);
 }
+
+// Export Express app for Vercel serverless deployment
+module.exports = app;
 
 
 
