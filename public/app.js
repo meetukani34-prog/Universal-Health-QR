@@ -1,10 +1,8 @@
 // --- GLOBAL CORE UTILITIES ---
 window.APP = { state: {} };
 // --- API CONFIGURATION ---
-// In production, set this to your Railway URL. In dev, it stays empty for local proxying.
-window.API_BASE_URL = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' 
-  ? '' 
-  : 'https://universal-health-qr-production.up.railway.app';
+// Use same-origin API routes for both local dev and Vercel deployment.
+window.API_BASE_URL = '';
 
 console.log('%c[Sarvam] Booting v1.1.2 @ ' + new Date().toLocaleTimeString(), 'color:#10B981;font-weight:bold');
 

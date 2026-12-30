@@ -542,11 +542,108 @@ function formatPatientFromDB(p) {
   return formatted;
 }
 
+function ensureSchemaAndSeed(conn) {
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS access_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id TEXT NOT NULL, accessor_id TEXT, accessor_name TEXT, accessor_type TEXT DEFAULT 'doctor', layer_accessed TEXT, purpose TEXT, timestamp TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS admins (id TEXT PRIMARY KEY, name TEXT NOT NULL, organization TEXT NOT NULL, org_type TEXT DEFAULT 'Hospital', email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS appointments (id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id TEXT NOT NULL, doctor_id TEXT NOT NULL, patient_name TEXT, doctor_name TEXT, date TEXT NOT NULL, time_slot TEXT, status TEXT DEFAULT 'booked', notes TEXT, created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS departments (id TEXT PRIMARY KEY, hospital_id TEXT NOT NULL, name TEXT NOT NULL, head_name TEXT, created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS doctors (id TEXT PRIMARY KEY, name TEXT NOT NULL, specialization TEXT, hospital TEXT, license_number TEXT, phone TEXT, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, latitude REAL, longitude REAL, consultation_fee INTEGER DEFAULT 500, experience_years INTEGER DEFAULT 0, available_days TEXT DEFAULT 'Mon,Tue,Wed,Thu,Fri', available_start TEXT DEFAULT '09:00', available_end TEXT DEFAULT '17:00', profile_photo TEXT, created_at TEXT DEFAULT (datetime('now')), medical_certificate TEXT, status TEXT DEFAULT 'pending', hospital_id TEXT, bio TEXT);
+    CREATE TABLE IF NOT EXISTS emergency_contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id TEXT NOT NULL, name TEXT NOT NULL, relationship TEXT NOT NULL, phone TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS hospital_beds (hospital_id TEXT PRIMARY KEY, icu_total INTEGER DEFAULT 0, icu_available INTEGER DEFAULT 0, general_total INTEGER DEFAULT 0, general_available INTEGER DEFAULT 0, maternity_total INTEGER DEFAULT 0, maternity_available INTEGER DEFAULT 0, pediatric_total INTEGER DEFAULT 0, pediatric_available INTEGER DEFAULT 0, emergency_total INTEGER DEFAULT 0, emergency_available INTEGER DEFAULT 0, last_updated TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS hospital_heads (id TEXT PRIMARY KEY, hospital_id TEXT NOT NULL, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS hospital_patient_archives (id TEXT PRIMARY KEY, hospital_id TEXT NOT NULL, patient_id TEXT NOT NULL, access_token TEXT NOT NULL, expires_at TEXT NOT NULL, status TEXT DEFAULT 'synced', created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS hospitals (id TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT, city TEXT, phone TEXT, email TEXT, type TEXT DEFAULT 'Hospital', logo TEXT, beds_total INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')), pincode TEXT, latitude REAL, longitude REAL);
+    CREATE TABLE IF NOT EXISTS insurance (id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id TEXT NOT NULL, provider TEXT, policy_number TEXT, abha_id TEXT, scheme_name TEXT);
+    CREATE TABLE IF NOT EXISTS inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, hospital_id TEXT NOT NULL, item_name TEXT NOT NULL, category TEXT DEFAULT 'Medicine', quantity INTEGER DEFAULT 0, unit TEXT DEFAULT 'pcs', reorder_level INTEGER DEFAULT 10, updated_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS lab_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id TEXT NOT NULL, report_type TEXT, age INTEGER, gender TEXT, analysis_json TEXT, created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS login_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, role TEXT NOT NULL, token_hash TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), expires_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS medical_history (id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id TEXT NOT NULL, allergies TEXT DEFAULT '[]', chronic_conditions TEXT DEFAULT '[]', immunization_status TEXT DEFAULT 'Not Updated', organ_donor_status TEXT DEFAULT 'No');
+    CREATE TABLE IF NOT EXISTS otp_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT NOT NULL, otp_hash TEXT NOT NULL, expires_at TEXT NOT NULL, purpose TEXT DEFAULT 'doctor_access', used INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS password_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, role TEXT NOT NULL, otp_hash TEXT NOT NULL, expires_at TEXT NOT NULL, used INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS patients (id TEXT PRIMARY KEY, name TEXT NOT NULL, dob TEXT NOT NULL, phone TEXT NOT NULL, blood_group TEXT NOT NULL, email TEXT UNIQUE, password_hash TEXT, gender TEXT, address TEXT, photo TEXT, abha_id TEXT, qr_code_url TEXT, created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS prescriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id TEXT NOT NULL, doctor_id TEXT, doctor_name TEXT, hospital TEXT, date TEXT DEFAULT (datetime('now')), medications TEXT DEFAULT '[]', notes TEXT, lab_report TEXT, lab_report_name TEXT);
+    CREATE TABLE IF NOT EXISTS staff (id TEXT PRIMARY KEY, hospital_id TEXT NOT NULL, department_id TEXT, name TEXT NOT NULL, role TEXT DEFAULT 'Nurse', phone TEXT, email TEXT, shift TEXT DEFAULT 'Day', created_at TEXT DEFAULT (datetime('now')));
+    CREATE TABLE IF NOT EXISTS super_admins (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')));
+  `);
+
+  const adminCount = conn.prepare('SELECT COUNT(*) as n FROM super_admins').get().n;
+  if (adminCount === 0) {
+    conn.prepare('INSERT INTO super_admins (id, name, email, password_hash) VALUES (?, ?, ?, ?)')
+      .run(uuidv4(), 'Super Admin', 'admin@uhqr.com', bcrypt.hashSync('Admin@123', 10));
+    console.log('  - Seeded default Super Admin');
+  }
+
+  const hospitalCount = conn.prepare('SELECT COUNT(*) as n FROM hospitals').get().n;
+  if (hospitalCount === 0) {
+    const now = new Date().toISOString();
+    const seedHospitals = [
+      {
+        id: 'hosp-general-blr',
+        name: 'Sarvam General Hospital',
+        address: 'MG Road, Central District',
+        city: 'Bangalore',
+        pincode: '560001',
+        phone: '+91 80 0000 0101',
+        email: 'care@sarvamgeneral.example',
+        type: 'Hospital',
+        beds_total: 120,
+        icu_total: 20, icu_available: 6,
+        general_total: 60, general_available: 24,
+        maternity_total: 15, maternity_available: 7,
+        pediatric_total: 10, pediatric_available: 4,
+        emergency_total: 15, emergency_available: 5
+      },
+      {
+        id: 'hosp-city-srt',
+        name: 'City Multispeciality Hospital',
+        address: 'Ring Road, Adajan',
+        city: 'Surat',
+        pincode: '395009',
+        phone: '+91 261 000 0202',
+        email: 'info@citymulti.example',
+        type: 'Hospital',
+        beds_total: 90,
+        icu_total: 15, icu_available: 3,
+        general_total: 45, general_available: 18,
+        maternity_total: 10, maternity_available: 4,
+        pediatric_total: 10, pediatric_available: 5,
+        emergency_total: 10, emergency_available: 2
+      },
+      {
+        id: 'hosp-apollo-ahm',
+        name: 'Metro Emergency & Trauma Center',
+        address: 'SG Highway, Satellite',
+        city: 'Ahmedabad',
+        pincode: '380015',
+        phone: '+91 79 0000 0303',
+        email: 'er@metrotrauma.example',
+        type: 'Hospital',
+        beds_total: 150,
+        icu_total: 30, icu_available: 9,
+        general_total: 70, general_available: 31,
+        maternity_total: 15, maternity_available: 6,
+        pediatric_total: 15, pediatric_available: 8,
+        emergency_total: 20, emergency_available: 7
+      }
+    ];
+    const insertH = conn.prepare(`INSERT INTO hospitals (id, name, address, city, phone, email, type, beds_total, pincode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const insertB = conn.prepare(`INSERT INTO hospital_beds (hospital_id, icu_total, icu_available, general_total, general_available, maternity_total, maternity_available, pediatric_total, pediatric_available, emergency_total, emergency_available, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const h of seedHospitals) {
+      insertH.run(h.id, h.name, h.address, h.city, h.phone, h.email, h.type, h.beds_total, h.pincode, now);
+      insertB.run(h.id, h.icu_total, h.icu_available, h.general_total, h.general_available, h.maternity_total, h.maternity_available, h.pediatric_total, h.pediatric_available, h.emergency_total, h.emergency_available, now);
+    }
+    console.log('  - Seeded default hospitals and bed availability');
+  }
+}
+
 async function initDB() {
   if (db) return;
   console.log('- Initializing SQLite Database...');
   try {
-    db = new Database(DB_PATH, process.env.VERCEL && DB_PATH === BUNDLED_DB_PATH ? { readonly: true } : {});
+    const isReadonly = process.env.VERCEL && DB_PATH === BUNDLED_DB_PATH;
+    db = new Database(DB_PATH, isReadonly ? { readonly: true } : {});
+    if (!isReadonly) ensureSchemaAndSeed(db);
     console.log('  - SQLite Connection Established:', DB_PATH);
   } catch (err) {
     console.error('  - SQLite Connection Failed:', err.message);
